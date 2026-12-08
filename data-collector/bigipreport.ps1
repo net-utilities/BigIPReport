@@ -621,6 +621,7 @@ $Global:paths.loggederrors = $Global:bigipreportconfig.Settings.ReportRoot + "js
 $Global:paths.asmpolicies = $Global:bigipreportconfig.Settings.ReportRoot + "json/asmpolicies.json"
 $Global:paths.nat = $Global:bigipreportconfig.Settings.ReportRoot + "json/nat.json"
 $Global:paths.state = $Global:bigipreportconfig.Settings.ReportRoot + "json/state.json"
+$VirtualServerCachePath = $Global:bigipreportconfig.Settings.ReportRoot + "json/virtualservers-cache.json"
 
 #Create types used to store the data gathered from the load balancers
 Add-Type @'
@@ -1501,6 +1502,49 @@ function Get-LTMInformation {
 
     #EndRegion
 
+    #Region Cache traffic group ownership information
+
+    $TrafficGroupOwnerDict = @{}
+    $AmbiguousTrafficGroups = @{}
+
+    try {
+        $Response = Invoke-RestMethod -WebSession $Session -Uri "https://$LoadBalancerIP/mgmt/tm/cm/traffic-group/stats"
+
+        foreach ($TrafficGroupProperty in $Response.entries.PSObject.Properties) {
+            $TrafficGroupStat = $TrafficGroupProperty.Value
+            $StatsEntries = $TrafficGroupStat.nestedStats.entries
+
+            if ($StatsEntries.failoverState.description -eq "active") {
+                $TrafficGroup = $StatsEntries.trafficGroup.description
+                $DeviceName = ($StatsEntries.deviceName.description -split '/')[-1]
+
+                if ($TrafficGroup -and $DeviceName) {
+                    if ($AmbiguousTrafficGroups.ContainsKey($TrafficGroup)) {
+                        continue
+                    }
+
+                    if ($TrafficGroupOwnerDict.ContainsKey($TrafficGroup) -and
+                        $TrafficGroupOwnerDict[$TrafficGroup] -ne $DeviceName) {
+                        $TrafficGroupOwnerDict.Remove($TrafficGroup)
+                        $AmbiguousTrafficGroups[$TrafficGroup] = $true
+                        log info "Conflicting active owners for traffic group $TrafficGroup; retaining virtual servers"
+                        continue
+                    }
+
+                    $TrafficGroupOwnerDict[$TrafficGroup] = $DeviceName
+                }
+            }
+        }
+
+        $LoadBalancerObjects.TrafficGroupOwners = $TrafficGroupOwnerDict
+        log verbose "Retrieved ownership for $($TrafficGroupOwnerDict.Count) active traffic groups"
+    } catch {
+        $Line = $_.InvocationInfo.ScriptLineNumber
+        log info "Unable to retrieve traffic group ownership; retaining existing virtual server collection. (line $Line)"
+    }
+
+    #EndRegion
+
     #Region Cache Virtual Server information
 
     log verbose "Caching Virtual servers"
@@ -2308,6 +2352,21 @@ if ($MissingData) {
         $TemporaryCache[$Path] = $Content
     }
 
+    # Prefer the complete virtual server cache during recovery.
+    if (Test-Path -LiteralPath $VirtualServerCachePath) {
+        try {
+            $CachedVirtualServers = Get-Content -LiteralPath $VirtualServerCachePath -Raw -ErrorAction Stop |
+                ConvertFrom-Json -AsHashtable -ErrorAction Stop
+
+            if ($CachedVirtualServers.Count -gt 0) {
+                $TemporaryCache['virtualservers'] = $CachedVirtualServers
+                log info "Using unfiltered virtual server cache for recovery"
+            }
+        } catch {
+            log info "Unable to read virtual server cache; using published report data"
+        }
+    }
+
     ForEach($Device in $FailedDevices){
         log info "Trying to load the data for $Device from the previous execution"
         try {
@@ -2379,6 +2438,107 @@ $Global:State["supportStates"] = Get-SupportEntitlements -Devices $ReportObjects
 $Global:State["failedDevices"] = Get-FailedDeviceAlerts -Devices $ReportObjects -State $State -AlertConfig $Bigipreportconfig.Settings.Alerts.FailedDevices -SlackWebHook $SlackWebHook
 
 #End Region
+
+#Region Preserve complete virtual server cache
+
+$VirtualServerCacheSaved = $false
+
+if (-not $MissingData) {
+    try {
+        $CacheData = ConvertTo-Json -InputObject @($Global:Out.VirtualServers) -Compress -Depth 5 -ErrorAction Stop
+        [System.IO.File]::WriteAllText(
+            "$VirtualServerCachePath.tmp",
+            $CacheData
+        )
+        [System.IO.File]::Move(
+            "$VirtualServerCachePath.tmp",
+            $VirtualServerCachePath,
+            $true
+        )
+        $VirtualServerCacheSaved = $true
+        log verbose "Saved complete virtual server cache ($($Global:Out.VirtualServers.Count) virtual servers)"
+    } catch {
+        log error "Unable to save virtual server cache; retaining all virtual servers"
+    }
+}
+
+#EndRegion
+
+#Region Filter virtual servers by traffic group ownership
+
+# Filter only published virtual servers, preserving complete
+# configuration data for dependency analysis and validation.
+if (-not $MissingData -and $VirtualServerCacheSaved) {
+    $NonOwnerVirtualServers = @{}
+
+    foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
+        $GroupDevices = @{}
+
+        foreach ($Device in $DeviceGroup.Device) {
+            $DeviceObjects = $Global:ReportObjects[$Device]
+
+            if ($DeviceObjects -and
+                $DeviceObjects.ContainsKey("TrafficGroupOwners") -and
+                $DeviceObjects.ContainsKey("VirtualServers")) {
+                $GroupDevices[$DeviceObjects.LoadBalancer.name] = $DeviceObjects
+            }
+        }
+
+        foreach ($DeviceName in $GroupDevices.Keys) {
+            $DeviceObjects = $GroupDevices[$DeviceName]
+            $Owners = $DeviceObjects.TrafficGroupOwners
+
+            foreach ($VirtualServer in $DeviceObjects.VirtualServers.Values) {
+                $TrafficGroup = $VirtualServer.trafficgroup
+
+                if (-not $TrafficGroup -or
+                    $TrafficGroup -eq "/Common/traffic-group-local-only") {
+                    continue
+                }
+
+                $Owner = $Owners[$TrafficGroup]
+
+                if (-not $Owner -or
+                    $Owner -eq $DeviceName -or
+                    -not $GroupDevices.ContainsKey($Owner)) {
+                    continue
+                }
+
+                $OwnerObjects = $GroupDevices[$Owner]
+
+                # Require agreement between both devices.
+                if ($OwnerObjects.TrafficGroupOwners[$TrafficGroup] -ne $Owner) {
+                    continue
+                }
+
+                # Never suppress a VIP without a matching owner-side VIP.
+                $OwnerVirtualServer = $OwnerObjects.VirtualServers[$VirtualServer.name]
+
+                if (-not $OwnerVirtualServer -or
+                    $OwnerVirtualServer.trafficgroup -ne $TrafficGroup) {
+                    continue
+                }
+
+                $Key = "$DeviceName|$($VirtualServer.name)"
+                $NonOwnerVirtualServers[$Key] = $true
+
+                log verbose "Skipping virtual server $($VirtualServer.name): traffic group $TrafficGroup is active on $Owner"
+            }
+        }
+    }
+
+    $Global:Out.VirtualServers = @(
+        $Global:Out.VirtualServers | Where-Object {
+            -not $NonOwnerVirtualServers.ContainsKey(
+                "$($_.loadbalancer)|$($_.name)"
+            )
+        }
+    )
+} else {
+    log info "Incomplete collection or unavailable cache; skipping traffic group ownership filtering"
+}
+
+#EndRegion
 
 #Region report stats
 $StatsMsg = "Stats:"
