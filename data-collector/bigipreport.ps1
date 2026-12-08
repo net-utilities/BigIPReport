@@ -1564,6 +1564,7 @@ function Get-LTMInformation {
                         }
                     } elseif ($MatchingTrafficCriteria.destinationaddressinline) {
                         $ObjTempVirtualServer.ip = $MatchingTrafficCriteria.destinationaddressinline + $ObjTempVirtualServer.ip
+                        $ObjTempVirtualServer.trafficgroup = $TrafficGroupDict["/" + $VirtualServer.partition + "/" + $MatchingTrafficCriteria.destinationaddressinline]
                     }
                     if ($MatchingTrafficCriteria.destinationportlist) {
                         $PortList = $MatchingTrafficCriteria.destinationportlist
