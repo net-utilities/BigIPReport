@@ -8,6 +8,7 @@ interface ISubject {
 }
 
 export default interface ICertificate {
+  isNonOwnerDuplicate?: boolean;
   issuer: string,
   loadbalancer: string,
   subjectAlternativeName: string ,

@@ -3,6 +3,7 @@ export interface IDataGroupData {
 }
 
 export default interface IDataGroup {
+  isNonOwnerDuplicate?: boolean;
   name: string,
   type: string,
   loadbalancer: string,
