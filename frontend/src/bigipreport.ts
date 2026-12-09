@@ -68,6 +68,9 @@ declare global {
 }
 
 window.addEventListener('load', async () => {
+  // Retain DataTables preferences indefinitely.
+  $.fn.dataTable.defaults.stateDuration = 0;
+
 
   // Animate loader off screen
   log('Starting window on load', 'INFO');

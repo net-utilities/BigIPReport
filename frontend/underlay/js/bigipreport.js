@@ -685,6 +685,8 @@ const buildJavascriptHref = (functionName, ...args) => (`javascript:${functionNa
     .join(',')});`);
 const joinEscapedLines = (values = []) => values.map(bigipreport_escapeHtml).join('<br>');
 window.addEventListener('load', () => bigipreport_awaiter(void 0, void 0, void 0, function* () {
+    // Retain DataTables preferences indefinitely.
+    $.fn.dataTable.defaults.stateDuration = 0;
     // Animate loader off screen
     log('Starting window on load', 'INFO');
     $('#firstlayerdetailscontentdiv').html(`
