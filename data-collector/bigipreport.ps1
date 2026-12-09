@@ -721,6 +721,7 @@ Add-Type @'
 
     public class Policy {
         public string name;
+        public string[] pools;
         public string[] virtualservers;
         public string definition;
         public string loadbalancer;
@@ -1283,6 +1284,7 @@ function Get-LTMInformation {
         $ObjF5Policy = New-Object -Type Policy
         $ObjF5Policy.loadbalancer = $LoadBalancerName
         $ObjF5Policy.name = $Policy.fullPath
+        $ObjF5Policy.pools = @()
 
         $exactStrategy = $Policy.strategy -replace "/Common/",""
 
@@ -1308,6 +1310,36 @@ function Get-LTMInformation {
                 }
                 $ObjF5Policy.definition += "`n        Do the following when traffic matches:"
                 ForEach ($action in $ruleSet.actionsReference.items) {
+
+                    # Collect pool dependencies independently of ASM actions.
+                    if ($action.pool) {
+                        $PoolName = [string]$action.pool
+
+                        if (-not $PoolName.StartsWith("/")) {
+                            $PolicyFolder = $Policy.fullPath.Substring(
+                                0, $Policy.fullPath.LastIndexOf("/")
+                            )
+                            $Candidates = @(
+                                "$PolicyFolder/$PoolName"
+                                "/Common/$PoolName"
+                            )
+                        } else {
+                            $Candidates = @($PoolName)
+                        }
+
+                        $MatchedPool = $Candidates |
+                            Where-Object {
+                                $LoadBalancerObjects.Pools.ContainsKey($_)
+                            } |
+                            Select-Object -First 1
+
+                        if ($MatchedPool) {
+                            $ObjF5Policy.pools += $MatchedPool
+                        } else {
+                            log info "Unresolved policy pool $PoolName in $($Policy.fullPath) on $LoadBalancerName"
+                        }
+                    }
+
                     if (Get-Member -inputobject $action -name 'asm') {
                         if ($action.asm -eq "true" -And ( Get-Member -inputobject $action -name 'enable' ) -And $action.enable -eq "true" -And $action.request -eq "true") {
                             $ObjF5Policy.definition += "`n        -Enable asm for policy '" + $action.policy + "' at request time."
@@ -1332,6 +1364,10 @@ function Get-LTMInformation {
             }
         }
         $ObjF5Policy.definition += "`n}"
+
+        $ObjF5Policy.pools = @(
+            $ObjF5Policy.pools | Sort-Object -Unique
+        )
 
         $ObjF5Policy.virtualServers = @()
 
@@ -1677,6 +1713,11 @@ function Get-LTMInformation {
                         #add LBname also to policy class
                         $TempLBlink = $PolicyName
                         $LoadBalancerObjects.Policies[$TempLBlink].virtualservers += $VirtualServer.fullPath
+
+                        $LinkedPolicy = $LoadBalancerObjects.Policies[$TempLBlink]
+                        if ($LinkedPolicy.pools.Count -gt 0) {
+                            $ObjTempVirtualServer.pools += [array]$LinkedPolicy.pools
+                        }
                     }
                 } catch {
                     log error "Policy on ${VirtualServer.policiesReference} not found for ${VirtualServer.name} on $LoadBalancerName"
