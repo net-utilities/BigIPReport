@@ -2370,11 +2370,13 @@ Function Write-TemporaryFiles {
 # Verify that data from all the load balancers has been indexed by checking the pools variable
 $MissingData = $false
 $FailedDevices= @()
+$IncompleteDeviceGroups = @{}
 
 log verbose "Checking for missing data"
 # For every load balancer IP we will check that no pools or virtual servers are missing
 Foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
     $DeviceGroupHasData = $False
+    $DeviceGroupMissingData = $false
     ForEach ($Device in $DeviceGroup.Device) {
         $FailedDevice = $False
         $LoadBalancerObjects = $Global:ReportObjects[$Device]
@@ -2434,11 +2436,22 @@ Foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceG
             $MissingData = $true
             $FailedDevice = $true
         }
-        If ($FailedDevice) { $FailedDevices += $Device }
+        If ($FailedDevice) {
+            $FailedDevices += $Device
+            $DeviceGroupMissingData = $true
+        }
     }
     If (-Not $DeviceGroupHasData) {
         log error "Missing data from device group containing $($DeviceGroup.Device -Join ", ")."
         $MissingData = $true
+        $DeviceGroupMissingData = $true
+    }
+
+    if ($DeviceGroupMissingData) {
+        $DeviceGroupKey = ConvertTo-Json -Compress -InputObject @(
+            $DeviceGroup.Device | Sort-Object -Unique
+        )
+        $IncompleteDeviceGroups[$DeviceGroupKey] = $true
     }
 }
 
@@ -2536,6 +2549,16 @@ function Get-VerifiedHAGroups {
         $DeviceGroup,
         [string[]]$RequiredObjects
     )
+
+    # Never suppress duplicates using incomplete or cached device data.
+    $DeviceGroupKey = ConvertTo-Json -Compress -InputObject @(
+        $DeviceGroup.Device | Sort-Object -Unique
+    )
+
+    if ($IncompleteDeviceGroups.ContainsKey($DeviceGroupKey)) {
+        log verbose "Skipping duplicate suppression for incomplete device group containing $($DeviceGroup.Device -join ', ')"
+        return
+    }
 
     $VerifiedGroups = @{}
 
@@ -2728,67 +2751,61 @@ function Get-RepresentativeDevice {
 # Mark non-owner duplicates without removing virtual server objects.
 $NonOwnerVirtualServers = @{}
 
-if (-not $MissingData) {
+foreach ($GroupDevices in @(
+    foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
+        Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "VirtualServers")
+    }
+)) {
 
-    foreach ($GroupDevices in @(
-        foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
-            Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "VirtualServers")
-        }
-    )) {
+    foreach ($DeviceName in $GroupDevices.Keys) {
+        $DeviceObjects = $GroupDevices[$DeviceName]
+        $Owners = $DeviceObjects.TrafficGroupOwners
 
-        foreach ($DeviceName in $GroupDevices.Keys) {
-            $DeviceObjects = $GroupDevices[$DeviceName]
-            $Owners = $DeviceObjects.TrafficGroupOwners
+        foreach ($VirtualServer in $DeviceObjects.VirtualServers.Values) {
+            $TrafficGroup = $VirtualServer.trafficgroup
 
-            foreach ($VirtualServer in $DeviceObjects.VirtualServers.Values) {
-                $TrafficGroup = $VirtualServer.trafficgroup
-
-                if (-not $TrafficGroup -or
-                    $TrafficGroup -eq "/Common/traffic-group-local-only") {
-                    continue
-                }
-
-                $Owner = $Owners[$TrafficGroup]
-
-                if (-not $Owner -or
-                    $Owner -eq $DeviceName -or
-                    -not $GroupDevices.ContainsKey($Owner)) {
-                    continue
-                }
-
-                $OwnerObjects = $GroupDevices[$Owner]
-
-                # Require consistent ownership across participating HA members.
-                $OwnershipAgrees = $true
-
-                foreach ($PeerObjects in $GroupDevices.Values) {
-                    if (-not $PeerObjects.TrafficGroupOwners -or
-                        $PeerObjects.TrafficGroupOwners[$TrafficGroup] -ne $Owner) {
-                        $OwnershipAgrees = $false
-                        break
-                    }
-                }
-
-                if (-not $OwnershipAgrees) {
-                    continue
-                }
-
-                # Never suppress a VIP without a matching owner-side VIP.
-                $OwnerVirtualServer = $OwnerObjects.VirtualServers[$VirtualServer.name]
-
-                if (-not $OwnerVirtualServer -or
-                    $OwnerVirtualServer.trafficgroup -ne $TrafficGroup) {
-                    continue
-                }
-
-                $Key = "$DeviceName|$($VirtualServer.name)"
-                $NonOwnerVirtualServers[$Key] = $true
+            if (-not $TrafficGroup -or
+                $TrafficGroup -eq "/Common/traffic-group-local-only") {
+                continue
             }
+
+            $Owner = $Owners[$TrafficGroup]
+
+            if (-not $Owner -or
+                $Owner -eq $DeviceName -or
+                -not $GroupDevices.ContainsKey($Owner)) {
+                continue
+            }
+
+            $OwnerObjects = $GroupDevices[$Owner]
+
+            # Require consistent ownership across participating HA members.
+            $OwnershipAgrees = $true
+
+            foreach ($PeerObjects in $GroupDevices.Values) {
+                if (-not $PeerObjects.TrafficGroupOwners -or
+                    $PeerObjects.TrafficGroupOwners[$TrafficGroup] -ne $Owner) {
+                    $OwnershipAgrees = $false
+                    break
+                }
+            }
+
+            if (-not $OwnershipAgrees) {
+                continue
+            }
+
+            # Never suppress a VIP without a matching owner-side VIP.
+            $OwnerVirtualServer = $OwnerObjects.VirtualServers[$VirtualServer.name]
+
+            if (-not $OwnerVirtualServer -or
+                $OwnerVirtualServer.trafficgroup -ne $TrafficGroup) {
+                continue
+            }
+
+            $Key = "$DeviceName|$($VirtualServer.name)"
+            $NonOwnerVirtualServers[$Key] = $true
         }
     }
-
-} else {
-    log info "Incomplete collection; skipping duplicate suppression"
 }
 
 foreach ($VirtualServer in $Global:Out.VirtualServers) {
@@ -2805,77 +2822,74 @@ log info "Marked $($NonOwnerVirtualServers.Count) non-owner duplicate virtual se
 
 $NonOwnerPools = @{}
 
-if (-not $MissingData) {
+foreach ($GroupDevices in @(
+    foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
+        Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "VirtualServers", "Pools")
+    }
+)) {
 
-    foreach ($GroupDevices in @(
-        foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
-            Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "VirtualServers", "Pools")
+    foreach ($DeviceName in $GroupDevices.Keys) {
+
+        $DeviceObjects = $GroupDevices[$DeviceName]
+        $PoolReferences = @{}
+
+        foreach ($VirtualServer in $DeviceObjects.VirtualServers.Values) {
+            foreach ($PoolName in $VirtualServer.pools) {
+                if (-not $PoolName) { continue }
+
+                if (-not $PoolReferences.ContainsKey($PoolName)) {
+                    $PoolReferences[$PoolName] = @()
+                }
+
+                $PoolReferences[$PoolName] += $VirtualServer
+            }
         }
-    )) {
 
-        foreach ($DeviceName in $GroupDevices.Keys) {
+        foreach ($Pool in $DeviceObjects.Pools.Values) {
 
-            $DeviceObjects = $GroupDevices[$DeviceName]
-            $PoolReferences = @{}
+            if ($Pool.orphaned -or
+                -not $PoolReferences.ContainsKey($Pool.name)) {
+                continue
+            }
 
-            foreach ($VirtualServer in $DeviceObjects.VirtualServers.Values) {
-                foreach ($PoolName in $VirtualServer.pools) {
-                    if (-not $PoolName) { continue }
+            $Suppress = $true
 
-                    if (-not $PoolReferences.ContainsKey($PoolName)) {
-                        $PoolReferences[$PoolName] = @()
-                    }
+            foreach ($VirtualServer in $PoolReferences[$Pool.name]) {
 
-                    $PoolReferences[$PoolName] += $VirtualServer
+                $VIPKey = "$DeviceName|$($VirtualServer.name)"
+
+                if (-not $NonOwnerVirtualServers.ContainsKey($VIPKey)) {
+                    $Suppress = $false
+                    break
+                }
+
+                $TrafficGroup = $VirtualServer.trafficgroup
+                $Owner = $DeviceObjects.TrafficGroupOwners[$TrafficGroup]
+
+                if (-not $Owner -or
+                    $Owner -eq $DeviceName -or
+                    -not $GroupDevices.ContainsKey($Owner)) {
+                    $Suppress = $false
+                    break
+                }
+
+                $OwnerObjects = $GroupDevices[$Owner]
+                $OwnerVIP = $OwnerObjects.VirtualServers[$VirtualServer.name]
+
+                if ($OwnerObjects.TrafficGroupOwners[$TrafficGroup] -ne $Owner -or
+                    -not $OwnerVIP -or
+                    $OwnerVIP.trafficgroup -ne $TrafficGroup -or
+                    $NonOwnerVirtualServers.ContainsKey("$Owner|$($VirtualServer.name)") -or
+                    $OwnerVIP.pools -notcontains $Pool.name -or
+                    -not $OwnerObjects.Pools.ContainsKey($Pool.name)) {
+
+                    $Suppress = $false
+                    break
                 }
             }
 
-            foreach ($Pool in $DeviceObjects.Pools.Values) {
-
-                if ($Pool.orphaned -or
-                    -not $PoolReferences.ContainsKey($Pool.name)) {
-                    continue
-                }
-
-                $Suppress = $true
-
-                foreach ($VirtualServer in $PoolReferences[$Pool.name]) {
-
-                    $VIPKey = "$DeviceName|$($VirtualServer.name)"
-
-                    if (-not $NonOwnerVirtualServers.ContainsKey($VIPKey)) {
-                        $Suppress = $false
-                        break
-                    }
-
-                    $TrafficGroup = $VirtualServer.trafficgroup
-                    $Owner = $DeviceObjects.TrafficGroupOwners[$TrafficGroup]
-
-                    if (-not $Owner -or
-                        $Owner -eq $DeviceName -or
-                        -not $GroupDevices.ContainsKey($Owner)) {
-                        $Suppress = $false
-                        break
-                    }
-
-                    $OwnerObjects = $GroupDevices[$Owner]
-                    $OwnerVIP = $OwnerObjects.VirtualServers[$VirtualServer.name]
-
-                    if ($OwnerObjects.TrafficGroupOwners[$TrafficGroup] -ne $Owner -or
-                        -not $OwnerVIP -or
-                        $OwnerVIP.trafficgroup -ne $TrafficGroup -or
-                        $NonOwnerVirtualServers.ContainsKey("$Owner|$($VirtualServer.name)") -or
-                        $OwnerVIP.pools -notcontains $Pool.name -or
-                        -not $OwnerObjects.Pools.ContainsKey($Pool.name)) {
-
-                        $Suppress = $false
-                        break
-                    }
-                }
-
-                if ($Suppress) {
-                    $NonOwnerPools["$DeviceName|$($Pool.name)"] = $true
-                }
+            if ($Suppress) {
+                $NonOwnerPools["$DeviceName|$($Pool.name)"] = $true
             }
         }
     }
@@ -2883,66 +2897,64 @@ if (-not $MissingData) {
 
 # Deduplicate orphaned pools by representative device.
 
-if (-not $MissingData) {
-    foreach ($GroupDevices in @(
-        foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
-            Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "TrafficGroupUnitIds", "VirtualServers", "Pools")
+foreach ($GroupDevices in @(
+    foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
+        Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "TrafficGroupUnitIds", "VirtualServers", "Pools")
+    }
+)) {
+
+    $RepresentativeDevice = Get-RepresentativeDevice -GroupDevices $GroupDevices -ObjectType "orphaned pools"
+
+    if (-not $RepresentativeDevice) {
+        log info "Unable to establish representative device for orphaned pools; retaining all copies"
+        continue
+    }
+
+    $RepresentativeObjects = $GroupDevices[$RepresentativeDevice]
+
+    $RepresentativeReferences = @{}
+
+    foreach ($VIP in $RepresentativeObjects.VirtualServers.Values) {
+        foreach ($PoolName in $VIP.pools) {
+            if ($PoolName) {
+                $RepresentativeReferences[$PoolName] = $true
+            }
         }
-    )) {
+    }
 
-        $RepresentativeDevice = Get-RepresentativeDevice -GroupDevices $GroupDevices -ObjectType "orphaned pools"
+    foreach ($DeviceName in $GroupDevices.Keys) {
 
-        if (-not $RepresentativeDevice) {
-            log info "Unable to establish representative device for orphaned pools; retaining all copies"
+        if ($DeviceName -eq $RepresentativeDevice) {
             continue
         }
 
-        $RepresentativeObjects = $GroupDevices[$RepresentativeDevice]
+        $DeviceObjects = $GroupDevices[$DeviceName]
+        $LocalReferences = @{}
 
-        $RepresentativeReferences = @{}
-
-        foreach ($VIP in $RepresentativeObjects.VirtualServers.Values) {
+        foreach ($VIP in $DeviceObjects.VirtualServers.Values) {
             foreach ($PoolName in $VIP.pools) {
                 if ($PoolName) {
-                    $RepresentativeReferences[$PoolName] = $true
+                    $LocalReferences[$PoolName] = $true
                 }
             }
         }
 
-        foreach ($DeviceName in $GroupDevices.Keys) {
+        foreach ($Pool in $DeviceObjects.Pools.Values) {
 
-            if ($DeviceName -eq $RepresentativeDevice) {
+            if (-not $Pool.orphaned -or
+                $LocalReferences.ContainsKey($Pool.name) -or
+                $RepresentativeReferences.ContainsKey($Pool.name)) {
                 continue
             }
 
-            $DeviceObjects = $GroupDevices[$DeviceName]
-            $LocalReferences = @{}
+            $RepresentativePool = $RepresentativeObjects.Pools[$Pool.name]
 
-            foreach ($VIP in $DeviceObjects.VirtualServers.Values) {
-                foreach ($PoolName in $VIP.pools) {
-                    if ($PoolName) {
-                        $LocalReferences[$PoolName] = $true
-                    }
-                }
+            if (-not $RepresentativePool -or
+                -not $RepresentativePool.orphaned) {
+                continue
             }
 
-            foreach ($Pool in $DeviceObjects.Pools.Values) {
-
-                if (-not $Pool.orphaned -or
-                    $LocalReferences.ContainsKey($Pool.name) -or
-                    $RepresentativeReferences.ContainsKey($Pool.name)) {
-                    continue
-                }
-
-                $RepresentativePool = $RepresentativeObjects.Pools[$Pool.name]
-
-                if (-not $RepresentativePool -or
-                    -not $RepresentativePool.orphaned) {
-                    continue
-                }
-
-                $NonOwnerPools["$DeviceName|$($Pool.name)"] = $true
-            }
+            $NonOwnerPools["$DeviceName|$($Pool.name)"] = $true
         }
     }
 }
@@ -2961,106 +2973,110 @@ log info "Marked $($NonOwnerPools.Count) non-owner duplicate pools"
 
 $NonOwneriRules = @{}
 
-if (-not $MissingData) {
+foreach ($GroupDevices in @(
+    foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
+        Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "VirtualServers", "iRules")
+    }
+)) {
 
-    foreach ($GroupDevices in @(
-        foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
-            Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "VirtualServers", "iRules")
+    # Select a representative device using the lowest shared
+    # floating traffic-group unit ID and verified active ownership.
+    $RepresentativeDevice = Get-RepresentativeDevice -GroupDevices $GroupDevices -ObjectType "unattached iRules"
+
+    if (-not $RepresentativeDevice) {
+        log info "Unable to establish representative device for unattached iRules; retaining all copies"
+    }
+
+    foreach ($DeviceName in $GroupDevices.Keys) {
+
+        $DeviceObjects = $GroupDevices[$DeviceName]
+
+        # Index iRules referenced by visible local virtual servers.
+        $VisibleRuleReferences = @{}
+
+        foreach ($VirtualServer in $DeviceObjects.VirtualServers.Values) {
+            if ($NonOwnerVirtualServers.ContainsKey(
+                "$DeviceName|$($VirtualServer.name)"
+            )) {
+                continue
+            }
+
+            foreach ($RuleName in $VirtualServer.irules) {
+                if ($RuleName) {
+                    $VisibleRuleReferences[$RuleName] = $true
+                }
+            }
         }
-    )) {
 
-        # Select a representative device using the lowest shared
-        # floating traffic-group unit ID and verified active ownership.
-        $RepresentativeDevice = Get-RepresentativeDevice -GroupDevices $GroupDevices -ObjectType "unattached iRules"
+        foreach ($Rule in $DeviceObjects.iRules.Values) {
 
-        if (-not $RepresentativeDevice) {
-            log info "Unable to establish representative device for unattached iRules; retaining all copies"
-        }
+            if ($VisibleRuleReferences.ContainsKey($Rule.name)) {
+                continue
+            }
 
-        foreach ($DeviceName in $GroupDevices.Keys) {
+            $Suppress = $true
 
-            $DeviceObjects = $GroupDevices[$DeviceName]
+            if (-not $Rule.virtualservers) {
 
-            foreach ($Rule in $DeviceObjects.iRules.Values) {
+                if ($RepresentativeDevice -and
+                    $DeviceName -ne $RepresentativeDevice) {
 
-                $Suppress = $true
+                    $OwnerRule = $GroupDevices[$RepresentativeDevice].iRules[$Rule.name]
 
-                foreach ($VirtualServer in $DeviceObjects.VirtualServers.Values) {
-                    if ($VirtualServer.irules -contains $Rule.name -and
-                        -not $NonOwnerVirtualServers.ContainsKey(
-                            "$DeviceName|$($VirtualServer.name)"
-                        )) {
-                        $Suppress = $false
-                        break
+                    if ($OwnerRule -and
+                        -not $OwnerRule.virtualservers -and
+                        $OwnerRule.definition -ceq $Rule.definition) {
+
+                        $NonOwneriRules["$DeviceName|$($Rule.name)"] = $true
                     }
                 }
 
-                if (-not $Suppress) {
-                    continue
+                continue
+            }
+
+            foreach ($VIPName in $Rule.virtualservers) {
+
+                $VirtualServer = $DeviceObjects.VirtualServers[$VIPName]
+
+                if (-not $VirtualServer -or
+                    $VirtualServer.irules -notcontains $Rule.name -or
+                    -not $NonOwnerVirtualServers.ContainsKey("$DeviceName|$VIPName")) {
+
+                    $Suppress = $false
+                    break
                 }
 
-                if (-not $Rule.virtualservers) {
+                $TrafficGroup = $VirtualServer.trafficgroup
+                $Owner = $DeviceObjects.TrafficGroupOwners[$TrafficGroup]
 
-                    if ($RepresentativeDevice -and
-                        $DeviceName -ne $RepresentativeDevice) {
+                if (-not $Owner -or
+                    $Owner -eq $DeviceName -or
+                    -not $GroupDevices.ContainsKey($Owner)) {
 
-                        $OwnerRule = $GroupDevices[$RepresentativeDevice].iRules[$Rule.name]
-
-                        if ($OwnerRule -and
-                            -not $OwnerRule.virtualservers -and
-                            $OwnerRule.definition -ceq $Rule.definition) {
-
-                            $NonOwneriRules["$DeviceName|$($Rule.name)"] = $true
-                        }
-                    }
-
-                    continue
+                    $Suppress = $false
+                    break
                 }
 
-                foreach ($VIPName in $Rule.virtualservers) {
+                $OwnerObjects = $GroupDevices[$Owner]
+                $OwnerVIP = $OwnerObjects.VirtualServers[$VIPName]
+                $OwnerRule = $OwnerObjects.iRules[$Rule.name]
 
-                    $VirtualServer = $DeviceObjects.VirtualServers[$VIPName]
+                if ($OwnerObjects.TrafficGroupOwners[$TrafficGroup] -ne $Owner -or
+                    -not $OwnerVIP -or
+                    $OwnerVIP.trafficgroup -ne $TrafficGroup -or
+                    $NonOwnerVirtualServers.ContainsKey("$Owner|$VIPName") -or
+                    $OwnerVIP.irules -notcontains $Rule.name -or
+                    -not $OwnerRule -or
+                    $OwnerRule.definition -cne $Rule.definition -or
+                    $OwnerRule.virtualservers -notcontains $VIPName) {
 
-                    if (-not $VirtualServer -or
-                        $VirtualServer.irules -notcontains $Rule.name -or
-                        -not $NonOwnerVirtualServers.ContainsKey("$DeviceName|$VIPName")) {
-
-                        $Suppress = $false
-                        break
-                    }
-
-                    $TrafficGroup = $VirtualServer.trafficgroup
-                    $Owner = $DeviceObjects.TrafficGroupOwners[$TrafficGroup]
-
-                    if (-not $Owner -or
-                        $Owner -eq $DeviceName -or
-                        -not $GroupDevices.ContainsKey($Owner)) {
-
-                        $Suppress = $false
-                        break
-                    }
-
-                    $OwnerObjects = $GroupDevices[$Owner]
-                    $OwnerVIP = $OwnerObjects.VirtualServers[$VIPName]
-                    $OwnerRule = $OwnerObjects.iRules[$Rule.name]
-
-                    if ($OwnerObjects.TrafficGroupOwners[$TrafficGroup] -ne $Owner -or
-                        -not $OwnerVIP -or
-                        $OwnerVIP.trafficgroup -ne $TrafficGroup -or
-                        $NonOwnerVirtualServers.ContainsKey("$Owner|$VIPName") -or
-                        $OwnerVIP.irules -notcontains $Rule.name -or
-                        -not $OwnerRule -or
-                        $OwnerRule.definition -cne $Rule.definition -or
-                        $OwnerRule.virtualservers -notcontains $VIPName) {
-
-                        $Suppress = $false
-                        break
-                    }
+                    $Suppress = $false
+                    break
                 }
+            }
 
-                if ($Suppress) {
-                    $NonOwneriRules["$DeviceName|$($Rule.name)"] = $true
-                }
+            if ($Suppress) {
+                $NonOwneriRules["$DeviceName|$($Rule.name)"] = $true
             }
         }
     }
@@ -3080,122 +3096,124 @@ log info "Marked $($NonOwneriRules.Count) non-owner duplicate iRules"
 
 $NonOwnerPolicies = @{}
 
-if (-not $MissingData) {
-    foreach ($GroupDevices in @(
-        foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
-            Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "VirtualServers", "Policies")
+foreach ($GroupDevices in @(
+    foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
+        Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "VirtualServers", "Policies")
+    }
+)) {
+
+    $RepresentativeDevice = Get-RepresentativeDevice -GroupDevices $GroupDevices -ObjectType "unattached policies"
+
+    $OwnerObjects = $null
+
+    if ($RepresentativeDevice) {
+        $OwnerObjects = $GroupDevices[$RepresentativeDevice]
+    } else {
+        log info "Unable to establish representative device for unattached policies; retaining unattached copies"
+    }
+
+    foreach ($DeviceName in $GroupDevices.Keys) {
+
+        $DeviceObjects = $GroupDevices[$DeviceName]
+
+        # Index policies referenced by visible local virtual servers.
+        $VisiblePolicyReferences = @{}
+
+        foreach ($VIP in $DeviceObjects.VirtualServers.Values) {
+            if ($NonOwnerVirtualServers.ContainsKey(
+                "$DeviceName|$($VIP.name)"
+            )) {
+                continue
+            }
+
+            foreach ($PolicyName in $VIP.policies) {
+                if ($PolicyName) {
+                    $VisiblePolicyReferences[$PolicyName] = $true
+                }
+            }
         }
-    )) {
 
-        $RepresentativeDevice = Get-RepresentativeDevice -GroupDevices $GroupDevices -ObjectType "unattached policies"
+        foreach ($Policy in $DeviceObjects.Policies.Values) {
 
-        $OwnerObjects = $null
+            if ($VisiblePolicyReferences.ContainsKey($Policy.name)) {
+                continue
+            }
 
-        if ($RepresentativeDevice) {
-            $OwnerObjects = $GroupDevices[$RepresentativeDevice]
-        } else {
-            log info "Unable to establish representative device for unattached policies; retaining unattached copies"
-        }
+            $PolicyVIPs = @(
+                $Policy.virtualservers | Where-Object { $_ }
+            )
 
-        foreach ($DeviceName in $GroupDevices.Keys) {
+            # Attached policies: determine ownership per VIP.
+            if ($PolicyVIPs.Count -gt 0) {
 
-            $DeviceObjects = $GroupDevices[$DeviceName]
+                $Suppress = $true
 
-            foreach ($Policy in $DeviceObjects.Policies.Values) {
+                foreach ($VIPName in $PolicyVIPs) {
 
-                $PolicyVIPs = @(
-                    $Policy.virtualservers | Where-Object { $_ }
-                )
+                    $VirtualServer = $DeviceObjects.VirtualServers[$VIPName]
 
-                # Preserve policies referenced by any visible local VIP.
-                $ReferencedByVisibleVIP = $false
-
-                foreach ($VIP in $DeviceObjects.VirtualServers.Values) {
-                    if ($VIP.policies -contains $Policy.name -and
+                    if (-not $VirtualServer -or
+                        $VirtualServer.policies -notcontains $Policy.name -or
                         -not $NonOwnerVirtualServers.ContainsKey(
-                            "$DeviceName|$($VIP.name)"
+                            "$DeviceName|$VIPName"
                         )) {
-                        $ReferencedByVisibleVIP = $true
+
+                        $Suppress = $false
+                        break
+                    }
+
+                    $TrafficGroup = $VirtualServer.trafficgroup
+                    $Owner = $DeviceObjects.TrafficGroupOwners[$TrafficGroup]
+
+                    if (-not $Owner -or
+                        $Owner -eq $DeviceName -or
+                        -not $GroupDevices.ContainsKey($Owner)) {
+
+                        $Suppress = $false
+                        break
+                    }
+
+                    $VIPOwnerObjects = $GroupDevices[$Owner]
+                    $OwnerVIP = $VIPOwnerObjects.VirtualServers[$VIPName]
+                    $OwnerPolicy = $VIPOwnerObjects.Policies[$Policy.name]
+
+                    if ($VIPOwnerObjects.TrafficGroupOwners[$TrafficGroup] -ne $Owner -or
+                        -not $OwnerVIP -or
+                        $OwnerVIP.trafficgroup -ne $TrafficGroup -or
+                        $NonOwnerVirtualServers.ContainsKey("$Owner|$VIPName") -or
+                        $OwnerVIP.policies -notcontains $Policy.name -or
+                        -not $OwnerPolicy -or
+                        $OwnerPolicy.virtualservers -notcontains $VIPName -or
+                        $OwnerPolicy.definition -cne $Policy.definition) {
+
+                        $Suppress = $false
                         break
                     }
                 }
 
-                if ($ReferencedByVisibleVIP) {
-                    continue
+                if ($Suppress) {
+                    $NonOwnerPolicies["$DeviceName|$($Policy.name)"] = $true
                 }
 
-                # Attached policies: determine ownership per VIP.
-                if ($PolicyVIPs.Count -gt 0) {
-
-                    $Suppress = $true
-
-                    foreach ($VIPName in $PolicyVIPs) {
-
-                        $VirtualServer = $DeviceObjects.VirtualServers[$VIPName]
-
-                        if (-not $VirtualServer -or
-                            $VirtualServer.policies -notcontains $Policy.name -or
-                            -not $NonOwnerVirtualServers.ContainsKey(
-                                "$DeviceName|$VIPName"
-                            )) {
-
-                            $Suppress = $false
-                            break
-                        }
-
-                        $TrafficGroup = $VirtualServer.trafficgroup
-                        $Owner = $DeviceObjects.TrafficGroupOwners[$TrafficGroup]
-
-                        if (-not $Owner -or
-                            $Owner -eq $DeviceName -or
-                            -not $GroupDevices.ContainsKey($Owner)) {
-
-                            $Suppress = $false
-                            break
-                        }
-
-                        $VIPOwnerObjects = $GroupDevices[$Owner]
-                        $OwnerVIP = $VIPOwnerObjects.VirtualServers[$VIPName]
-                        $OwnerPolicy = $VIPOwnerObjects.Policies[$Policy.name]
-
-                        if ($VIPOwnerObjects.TrafficGroupOwners[$TrafficGroup] -ne $Owner -or
-                            -not $OwnerVIP -or
-                            $OwnerVIP.trafficgroup -ne $TrafficGroup -or
-                            $NonOwnerVirtualServers.ContainsKey("$Owner|$VIPName") -or
-                            $OwnerVIP.policies -notcontains $Policy.name -or
-                            -not $OwnerPolicy -or
-                            $OwnerPolicy.virtualservers -notcontains $VIPName -or
-                            $OwnerPolicy.definition -cne $Policy.definition) {
-
-                            $Suppress = $false
-                            break
-                        }
-                    }
-
-                    if ($Suppress) {
-                        $NonOwnerPolicies["$DeviceName|$($Policy.name)"] = $true
-                    }
-
-                    continue
-                }
-
-                # Unattached policies: use the lowest-unit-ID representative.
-                if (-not $RepresentativeDevice -or
-                    $DeviceName -eq $RepresentativeDevice) {
-                    continue
-                }
-
-                $OwnerPolicy = $OwnerObjects.Policies[$Policy.name]
-
-                if (-not $OwnerPolicy -or
-                    ($OwnerPolicy.virtualservers -and
-                     $OwnerPolicy.virtualservers.Count -gt 0) -or
-                    $OwnerPolicy.definition -cne $Policy.definition) {
-                    continue
-                }
-
-                $NonOwnerPolicies["$DeviceName|$($Policy.name)"] = $true
+                continue
             }
+
+            # Unattached policies: use the lowest-unit-ID representative.
+            if (-not $RepresentativeDevice -or
+                $DeviceName -eq $RepresentativeDevice) {
+                continue
+            }
+
+            $OwnerPolicy = $OwnerObjects.Policies[$Policy.name]
+
+            if (-not $OwnerPolicy -or
+                ($OwnerPolicy.virtualservers -and
+                 $OwnerPolicy.virtualservers.Count -gt 0) -or
+                $OwnerPolicy.definition -cne $Policy.definition) {
+                continue
+            }
+
+            $NonOwnerPolicies["$DeviceName|$($Policy.name)"] = $true
         }
     }
 }
@@ -3215,109 +3233,107 @@ log info "Marked $($NonOwnerPolicies.Count) non-owner duplicate policies"
 $NonOwnerDataGroups = @{}
 $NonOwnerCertificates = @{}
 
-if (-not $MissingData) {
-    foreach ($GroupDevices in @(
-        foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
-            Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "TrafficGroupUnitIds", "DataGroups", "Certificates")
-        }
-    )) {
+foreach ($GroupDevices in @(
+    foreach ($DeviceGroup in $Global:Bigipreportconfig.Settings.DeviceGroups.DeviceGroup) {
+        Get-VerifiedHAGroups -DeviceGroup $DeviceGroup -RequiredObjects @("TrafficGroupOwners", "TrafficGroupUnitIds", "DataGroups", "Certificates")
+    }
+)) {
 
-        $RepresentativeDevice = Get-RepresentativeDevice -GroupDevices $GroupDevices -ObjectType "data groups and certificates"
+    $RepresentativeDevice = Get-RepresentativeDevice -GroupDevices $GroupDevices -ObjectType "data groups and certificates"
 
-        if (-not $RepresentativeDevice) {
-            log info "Unable to establish representative device for data groups and certificates; retaining all copies"
+    if (-not $RepresentativeDevice) {
+        log info "Unable to establish representative device for data groups and certificates; retaining all copies"
+        continue
+    }
+
+    $RepresentativeObjects = $GroupDevices[$RepresentativeDevice]
+
+    foreach ($DeviceName in $GroupDevices.Keys) {
+
+        if ($DeviceName -eq $RepresentativeDevice) {
             continue
         }
 
-        $RepresentativeObjects = $GroupDevices[$RepresentativeDevice]
+        $DeviceObjects = $GroupDevices[$DeviceName]
 
-        foreach ($DeviceName in $GroupDevices.Keys) {
+        # Data groups
+        foreach ($DG in $DeviceObjects.DataGroups.Values) {
 
-            if ($DeviceName -eq $RepresentativeDevice) {
+            $OwnerDG = $RepresentativeObjects.DataGroups[$DG.name]
+
+            if (-not $OwnerDG -or
+                $DG.type -cne $OwnerDG.type) {
                 continue
             }
 
-            $DeviceObjects = $GroupDevices[$DeviceName]
+            $LocalPools = @($DG.pools | Sort-Object -CaseSensitive)
+            $OwnerPools = @($OwnerDG.pools | Sort-Object -CaseSensitive)
 
-            # Data groups
-            foreach ($DG in $DeviceObjects.DataGroups.Values) {
-
-                $OwnerDG = $RepresentativeObjects.DataGroups[$DG.name]
-
-                if (-not $OwnerDG -or
-                    $DG.type -cne $OwnerDG.type) {
-                    continue
-                }
-
-                $LocalPools = @($DG.pools | Sort-Object -CaseSensitive)
-                $OwnerPools = @($OwnerDG.pools | Sort-Object -CaseSensitive)
-
-                if (($LocalPools | ConvertTo-Json -Compress -AsArray) -cne
-                    ($OwnerPools | ConvertTo-Json -Compress -AsArray)) {
-                    continue
-                }
-
-                if (($null -eq $DG.data) -ne
-                    ($null -eq $OwnerDG.data)) {
-                    continue
-                }
-
-                $SameData = $true
-
-                if ($null -ne $DG.data) {
-
-                    if ($DG.data.Count -ne $OwnerDG.data.Count) {
-                        continue
-                    }
-
-                    foreach ($Key in $DG.data.Keys) {
-                        if ($OwnerDG.data.Keys -cnotcontains $Key -or
-                            $DG.data[$Key] -cne $OwnerDG.data[$Key]) {
-
-                            $SameData = $false
-                            break
-                        }
-                    }
-                }
-
-                if (-not $SameData) {
-                    continue
-                }
-
-                $NonOwnerDataGroups["$DeviceName|$($DG.name)"] = $true
+            if (($LocalPools | ConvertTo-Json -Compress -AsArray) -cne
+                ($OwnerPools | ConvertTo-Json -Compress -AsArray)) {
+                continue
             }
 
-            # Certificates
-            foreach ($Cert in $DeviceObjects.Certificates.Values) {
+            if (($null -eq $DG.data) -ne
+                ($null -eq $OwnerDG.data)) {
+                continue
+            }
 
-                $OwnerCert = $RepresentativeObjects.Certificates[$Cert.fileName]
+            $SameData = $true
 
-                if (-not $OwnerCert -or
-                    $Cert.expirationDate -ne $OwnerCert.expirationDate -or
-                    $Cert.issuer -cne $OwnerCert.issuer -or
-                    $Cert.subjectAlternativeName -cne $OwnerCert.subjectAlternativeName) {
+            if ($null -ne $DG.data) {
+
+                if ($DG.data.Count -ne $OwnerDG.data.Count) {
                     continue
                 }
 
-                $SameSubject = $true
+                foreach ($Key in $DG.data.Keys) {
+                    if (-not $OwnerDG.data.ContainsKey($Key) -or
+                        $DG.data[$Key] -cne $OwnerDG.data[$Key]) {
 
-                foreach ($Field in @(
-                    "commonName",
-                    "countryName",
-                    "stateName",
-                    "localityName",
-                    "organizationName",
-                    "divisionName"
-                )) {
-                    if ($Cert.subject.$Field -cne $OwnerCert.subject.$Field) {
-                        $SameSubject = $false
+                        $SameData = $false
                         break
                     }
                 }
+            }
 
-                if ($SameSubject) {
-                    $NonOwnerCertificates["$DeviceName|$($Cert.fileName)"] = $true
+            if (-not $SameData) {
+                continue
+            }
+
+            $NonOwnerDataGroups["$DeviceName|$($DG.name)"] = $true
+        }
+
+        # Certificates
+        foreach ($Cert in $DeviceObjects.Certificates.Values) {
+
+            $OwnerCert = $RepresentativeObjects.Certificates[$Cert.fileName]
+
+            if (-not $OwnerCert -or
+                $Cert.expirationDate -ne $OwnerCert.expirationDate -or
+                $Cert.issuer -cne $OwnerCert.issuer -or
+                $Cert.subjectAlternativeName -cne $OwnerCert.subjectAlternativeName) {
+                continue
+            }
+
+            $SameSubject = $true
+
+            foreach ($Field in @(
+                "commonName",
+                "countryName",
+                "stateName",
+                "localityName",
+                "organizationName",
+                "divisionName"
+            )) {
+                if ($Cert.subject.$Field -cne $OwnerCert.subject.$Field) {
+                    $SameSubject = $false
+                    break
                 }
+            }
+
+            if ($SameSubject) {
+                $NonOwnerCertificates["$DeviceName|$($Cert.fileName)"] = $true
             }
         }
     }
