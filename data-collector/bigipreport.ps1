@@ -2544,11 +2544,10 @@ $Global:State["failedDevices"] = Get-FailedDeviceAlerts -Devices $ReportObjects 
 
 #Region Shared duplicate suppression functions
 
-function Get-VerifiedHAGroups {
-    param(
-        $DeviceGroup,
-        [string[]]$RequiredObjects
-    )
+$VerifiedHATopologyCache = @{}
+
+function Get-VerifiedHATopology {
+    param($DeviceGroup)
 
     # Never suppress duplicates using incomplete or cached device data.
     $DeviceGroupKey = ConvertTo-Json -Compress -InputObject @(
@@ -2560,7 +2559,15 @@ function Get-VerifiedHAGroups {
         return
     }
 
+    if ($VerifiedHATopologyCache.ContainsKey($DeviceGroupKey)) {
+        foreach ($Group in $VerifiedHATopologyCache[$DeviceGroupKey]) {
+            ,$Group
+        }
+        return
+    }
+
     $VerifiedGroups = @{}
+    $ConsistentGroups = [System.Collections.Generic.List[object]]::new()
 
     foreach ($Device in $DeviceGroup.Device) {
         $DeviceObjects = $Global:ReportObjects[$Device]
@@ -2582,19 +2589,6 @@ function Get-VerifiedHAGroups {
 
         if ($Members.Count -lt 2 -or
             $Members -notcontains $DeviceName) {
-            continue
-        }
-
-        $Complete = $true
-
-        foreach ($RequiredObject in $RequiredObjects) {
-            if (-not $DeviceObjects.ContainsKey($RequiredObject)) {
-                $Complete = $false
-                break
-            }
-        }
-
-        if (-not $Complete) {
             continue
         }
 
@@ -2662,10 +2656,49 @@ function Get-VerifiedHAGroups {
         }
 
         if ($Consistent) {
-            ,$Group
+            $ConsistentGroups.Add($Group)
+        }
+    }
+
+    $VerifiedHATopologyCache[$DeviceGroupKey] = $ConsistentGroups
+
+    foreach ($Group in $ConsistentGroups) {
+        ,$Group
+    }
+}
+
+function Get-VerifiedHAGroups {
+    param(
+        $DeviceGroup,
+        [string[]]$RequiredObjects
+    )
+
+    foreach ($Group in @(Get-VerifiedHATopology -DeviceGroup $DeviceGroup)) {
+        $EligibleDevices = @{}
+
+        foreach ($DeviceName in $Group.Keys) {
+            $DeviceObjects = $Group[$DeviceName]
+            $Complete = $true
+
+            foreach ($RequiredObject in $RequiredObjects) {
+                if (-not $DeviceObjects.ContainsKey($RequiredObject)) {
+                    $Complete = $false
+                    break
+                }
+            }
+
+            if ($Complete) {
+                $EligibleDevices[$DeviceName] = $DeviceObjects
+            }
+        }
+
+        if ($EligibleDevices.Count -ge 2) {
+            ,$EligibleDevices
         }
     }
 }
+
+$RepresentativeDeviceCache = @{}
 
 function Get-RepresentativeDevice {
     param(
@@ -2676,6 +2709,24 @@ function Get-RepresentativeDevice {
     if ($GroupDevices.Count -lt 2) {
         return $null
     }
+
+    $CacheKey = ConvertTo-Json -Compress -InputObject @(
+        $GroupDevices.Keys | Sort-Object
+    )
+
+    if ($RepresentativeDeviceCache.ContainsKey($CacheKey)) {
+        $Cached = $RepresentativeDeviceCache[$CacheKey]
+
+        if ($null -ne $Cached) {
+            log info "Using $($Cached.Device) as representative for $ObjectType (traffic group $($Cached.TrafficGroup), unit ID $($Cached.UnitId))"
+            return $Cached.Device
+        }
+
+        return $null
+    }
+
+    # Cache unsuccessful selections as well.
+    $RepresentativeDeviceCache[$CacheKey] = $null
 
     $ReferenceDeviceName = @($GroupDevices.Keys | Sort-Object)[0]
     $ReferenceObjects = $GroupDevices[$ReferenceDeviceName]
@@ -2734,6 +2785,12 @@ function Get-RepresentativeDevice {
             $GroupDevices.ContainsKey($UniqueOwners[0])) {
 
             $Representative = $UniqueOwners[0]
+
+            $RepresentativeDeviceCache[$CacheKey] = @{
+                Device = $Representative
+                TrafficGroup = $Candidate.Name
+                UnitId = $Candidate.UnitId
+            }
 
             log info "Using $Representative as representative for $ObjectType (traffic group $($Candidate.Name), unit ID $($Candidate.UnitId))"
 
