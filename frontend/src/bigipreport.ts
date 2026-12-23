@@ -1470,7 +1470,7 @@ function setupVirtualServerTable() {
   siteData.bigipTable = $('table#allbigips').DataTable({
     autoWidth: false,
     deferRender: true,
-    data: siteData.virtualservers,
+    data: siteData.virtualservers.filter(item => item.isNonOwnerDuplicate !== true),
     createdRow (row) {
       $(row).addClass('virtualserverrow');
     },
@@ -1818,7 +1818,7 @@ function setupiRuleTable() {
   siteData.iRuleTable = $('table#iRuleTable').DataTable({ // eslint-disable-line new-cap
     autoWidth: false,
     deferRender: true,
-    data: siteData.irules,
+    data: siteData.irules.filter(item => item.isNonOwnerDuplicate !== true),
     columns: [
       {
         data: 'loadbalancer',
@@ -2016,7 +2016,7 @@ function setupPolicyTable() {
   siteData.PolicyTable = $('table#PolicyTable').DataTable({
     autoWidth: false,
     deferRender: true,
-    data: siteData.policies,
+    data: siteData.policies.filter(item => item.isNonOwnerDuplicate !== true),
     columns: [
       {
         data: 'loadbalancer',
@@ -2183,7 +2183,7 @@ function setupPoolTable() {
   siteData.poolTable = $('table#poolTable').DataTable({ // eslint-disable-line new-cap
     autoWidth: false,
     deferRender: true,
-    data: siteData.pools,
+    data: siteData.pools.filter(item => item.isNonOwnerDuplicate !== true),
     columns: [
       {
         data: 'loadbalancer',
@@ -2380,7 +2380,7 @@ function setupDataGroupTable() {
   siteData.dataGroupTable = $('table#dataGroupTable').DataTable({ // eslint-disable-line new-cap
     autoWidth: false,
     deferRender: true,
-    data: siteData.datagroups,
+    data: siteData.datagroups.filter(item => item.isNonOwnerDuplicate !== true),
     columns: [
       {
         data: 'loadbalancer',
@@ -2581,7 +2581,7 @@ function setupCertificateTable() {
   ).DataTable({ // eslint-disable-line new-cap
     autoWidth: false,
     deferRender: true,
-    data: siteData.certificates,
+    data: siteData.certificates.filter(item => item.isNonOwnerDuplicate !== true),
     columns: [
       {
         data: 'loadbalancer',

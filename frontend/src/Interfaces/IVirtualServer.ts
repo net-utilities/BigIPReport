@@ -1,4 +1,5 @@
 export default interface IVirtualServer {
+  isNonOwnerDuplicate?: boolean;
     asmPolicies?: string[],
     availability: string,
     compressionprofile: string,

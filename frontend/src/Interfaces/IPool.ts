@@ -12,6 +12,7 @@ export interface IMember {
 }
 
 export default interface IPool {
+  isNonOwnerDuplicate?: boolean;
   description: string;
   enabled: string;
   loadbalancingmethod: string;
